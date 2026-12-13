@@ -1,0 +1,34 @@
+# Symbols the bot is allowed to analyse and trade.
+watchlist: [AAPL, MSFT, NVDA, AMZN, GOOGL, META, SPY, QQQ]
+
+# Safety: live trading needs BOTH this flag and TRADING_MODE=live in .env.
+allow_live: false
+
+schedule:
+  timezone: America/New_York
+  times: ["10:00", "12:30", "15:30"]   # weekdays; holidays skipped via Alpaca clock
+
+data:
+  bar_days: 120          # daily bars of history used for indicators
+  news_per_symbol: 5
+  news_lookback_days: 3
+
+analyst:
+  model: claude-opus-5-5
+  effort: high
+  max_tokens: 16000
+
+risk:
+  max_position_pct: 0.10       # of equity, per symbol
+  max_total_exposure_pct: 0.80 # of equity, across all positions
+  max_open_positions: 8
+  min_confidence: 0.65
+  max_stop_loss_pct: 0.08      # stops wider than this are rejected
+  default_stop_loss_pct: 0.05  # used if Claude omits a stop
+  default_take_profit_pct: 0.10
+  daily_loss_limit_pct: 0.03   # no new buys once equity is down this much on the day
+  cooldown_minutes: 120        # per symbol, after any trade
+
+storage:
+  db_path: data/trading.db
+  log_path: logs/bot.log
