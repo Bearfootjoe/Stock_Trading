@@ -61,6 +61,34 @@ To use cron instead of `schedule`, run `run-once` at the times you want. It exit
 - Size = min(Claude's request, `max_position_pct`, remaining total exposure, buying power), rounded down to whole shares.
 - No shorting and no options.
 
+## Backtesting
+
+`trading-bot backtest` replays history day by day through the **same snapshot builder and risk engine** the live bot uses.
+
+```bash
+# Free rule-based baseline (SMA trend), real Alpaca data, no Claude calls
+trading-bot backtest --start 2025-01-01 --end 2025-12-31 --strategy sma
+
+# The live Claude analyst, deciding once a week, capped at 60 paid calls
+trading-bot backtest --start 2025-01-01 --end 2025-12-31 --strategy claude --every 5 --max-calls 60
+
+# Same, with tickers/dates/news hidden from the model (see "hindsight" below)
+trading-bot backtest --start 2025-01-01 --end 2025-12-31 --strategy claude --every 5 --anonymize
+
+# Offline: bars from SYMBOL.csv files (columns date,open,high,low,close,volume)
+trading-bot backtest --start 2025-01-01 --end 2025-12-31 --csv-dir path/to/csvs
+```
+
+**How a day is simulated:** yesterday's orders fill at today's **open** (plus `--slippage-bps`). Then stop-loss and take-profit levels are checked against today's high and low. A gap through a level fills at the open, and if both levels are touched on the same day the **stop is assumed to hit first**. The portfolio is then marked at the close. On decision days, a snapshot is built from data **up to today's close only**: indicators from past bars, and news published before 20:00 UTC. It goes to the strategy, and approved orders are queued for the next open. The risk rules are the same as live: sizing, exposure caps, daily loss breaker, cooldowns.
+
+**Output:** a summary in the terminal, plus `data/backtests/<run>/` containing `summary.json`, `equity.csv` (with the benchmark), `trades.csv`, `fills.csv` and `decisions.csv`. The decisions file includes Claude's reasoning and each risk verdict. Metrics: total return, CAGR, volatility, Sharpe, Sortino, max drawdown (all against buy-and-hold `--benchmark`, SPY by default), plus trade count, win rate, average win and loss, profit factor, holding time, exit reasons and exposure.
+
+**Cost control:** every Claude response is cached in `data/backtest_cache.db`, keyed by model, effort, prompt and the exact snapshot, so re-running the same backtest costs nothing. `--max-calls` (default 50) is a hard cap on *paid* calls. When it's hit, the run stops and reports partial results. Market data is cached in `data/cache/`. `--every N` decides every N trading days, which divides the number of calls by N.
+
+**Hindsight bias:** Claude may remember how real stocks moved during periods before its training cutoff. A backtest on real tickers and dates can therefore look much better than live trading would. The report warns about this. `--anonymize` hides identity: tickers become `ASSET_n`, dates become day numbers, each symbol's prices are rescaled so the first close is 100, and news is dropped (headlines name companies). That makes it a fairer test of how Claude reads the indicators, at the cost of losing news. The most trustworthy evidence is a period after the model's training cutoff, or forward paper trading.
+
+**Other limits:** decisions use each day's full bar, while the live bot runs intraday. There are no commissions, no partial fills, no dividends or borrowing. When you add to a position, the newest stop and target apply to the whole position.
+
 ## Safety
 
 - **Paper by default.** Live trading needs **both** `TRADING_MODE=live` in `.env` **and** `allow_live: true` in `config.yaml`. With only one of them set, the bot refuses to start.
@@ -85,6 +113,13 @@ src/trading_bot/
   storage.py      SQLite persistence
   cycle.py        one end-to-end cycle
   main.py         CLI
+  backtest/
+    data.py       historical bars + news (Alpaca with disk cache, or CSV)
+    sim.py        portfolio simulator: next-open fills, bracket exits, slippage
+    strategies.py Claude decider (cache + call cap) and SMA-trend baseline
+    anonymize.py  hides tickers/dates/news from the model
+    engine.py     day-by-day loop, outputs, summary
+    metrics.py    return/risk/trade statistics
 tests/            unit + end-to-end tests with fake broker / data / Claude
 ```
 
@@ -99,4 +134,4 @@ The tests need no network or keys. The analyst tests run the real Anthropic SDK 
 
 ## Possible next steps
 
-Backtesting harness, web dashboard, a checklist for moving to live trading, a model/effort cost comparison, richer data (fundamentals, earnings calendar).
+Charts of backtest results, web dashboard, a checklist for moving to live trading, a model/effort cost comparison, richer data (fundamentals, earnings calendar).

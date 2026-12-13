@@ -126,6 +126,77 @@ def cmd_report(settings: Settings, cycles: int) -> int:
     return 0
 
 
+def cmd_backtest(settings: Settings, a: argparse.Namespace) -> int:
+    import pandas as pd
+
+    from .backtest.data import load_alpaca, load_csv_dir
+    from .backtest.engine import BacktestParams, format_summary, run_backtest, save_result
+    from .backtest.strategies import BudgetExceeded, SmaTrendDecider
+
+    app = settings.app
+    symbols = [s.upper() for s in (a.symbols or app.watchlist)]
+    start, end = pd.Timestamp(a.start), pd.Timestamp(a.end)
+    if end <= start:
+        print("--end must be after --start", file=sys.stderr)
+        return 2
+    load_syms = sorted(set(symbols) | ({a.benchmark.upper()} if a.benchmark else set()))
+    if a.csv_dir:
+        data = load_csv_dir(a.csv_dir, load_syms)
+    else:
+        sec = settings.secrets
+        if not sec.alpaca_api_key:
+            print("Set ALPACA_API_KEY/SECRET (or use --csv-dir).", file=sys.stderr)
+            return 2
+        data = load_alpaca(
+            sec.alpaca_api_key,
+            sec.alpaca_secret_key,
+            load_syms,
+            start,
+            end,
+            warmup_days=app.data.bar_days,
+            feed=a.feed,
+            with_news=a.strategy == "claude" and not a.no_news and not a.anonymize,
+        )
+
+    if a.strategy == "claude":
+        from .analyst import ClaudeAnalyst
+        from .backtest.strategies import ClaudeDecider, ResponseCache
+
+        days = len(data.calendar(start, end))
+        est = -(-max(days - 1, 0) // a.every)
+        log.info(
+            "Up to %d decision days -> up to %d Claude calls (cached ones are free); "
+            "cap --max-calls=%d",
+            est,
+            est,
+            a.max_calls,
+        )
+        decider = ClaudeDecider(ClaudeAnalyst(app.analyst), ResponseCache(a.cache_db), a.max_calls)
+    else:
+        decider = SmaTrendDecider()
+
+    params = BacktestParams(
+        start=start,
+        end=end,
+        symbols=symbols,
+        initial_cash=a.cash,
+        every_n_days=a.every,
+        slippage_bps=a.slippage_bps,
+        anonymize=a.anonymize,
+        use_news=not a.no_news,
+        benchmark=a.benchmark or None,
+    )
+    try:
+        result = run_backtest(data, decider, app, params)
+    except (ValueError, BudgetExceeded) as e:
+        print(f"Backtest failed: {e}", file=sys.stderr)
+        return 1
+    out = save_result(result, a.out)
+    print(format_summary(result))
+    print(f"\nResults written to {out}/")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="trading-bot", description=__doc__)
     p.add_argument("--config", default="config.yaml")
@@ -138,6 +209,33 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--dry-run", action="store_true")
     rep = sub.add_parser("report", help="print equity and recent decisions")
     rep.add_argument("-n", "--cycles", type=int, default=5)
+    b = sub.add_parser("backtest", help="replay history through a strategy")
+    b.add_argument("--start", required=True, help="YYYY-MM-DD")
+    b.add_argument("--end", required=True, help="YYYY-MM-DD")
+    b.add_argument(
+        "--strategy",
+        choices=["claude", "sma"],
+        default="sma",
+        help="claude = the live analyst (paid API calls); sma = free baseline",
+    )
+    b.add_argument("--symbols", nargs="+", help="default: config watchlist")
+    b.add_argument("--benchmark", default="SPY", help="buy-and-hold comparison ('' for basket)")
+    b.add_argument("--every", type=int, default=1, help="decide every N trading days")
+    b.add_argument("--cash", type=float, default=100_000.0)
+    b.add_argument("--slippage-bps", type=float, default=5.0)
+    b.add_argument(
+        "--anonymize",
+        action="store_true",
+        help="hide tickers/dates/news from the model to limit hindsight",
+    )
+    b.add_argument("--no-news", action="store_true")
+    b.add_argument(
+        "--max-calls", type=int, default=50, help="hard cap on paid Claude calls this run"
+    )
+    b.add_argument("--csv-dir", help="load bars from SYMBOL.csv files instead of Alpaca")
+    b.add_argument("--feed", choices=["sip", "iex"], default="sip")
+    b.add_argument("--cache-db", default="data/backtest_cache.db")
+    b.add_argument("--out", default="data/backtests")
     args = p.parse_args(argv)
 
     settings = load_settings(args.config)
@@ -146,6 +244,8 @@ def main(argv: list[str] | None = None) -> int:
         return build_and_run(settings, args.dry_run, args.force)
     if args.cmd == "schedule":
         return cmd_schedule(settings, args.dry_run)
+    if args.cmd == "backtest":
+        return cmd_backtest(settings, args)
     return cmd_report(settings, args.cycles)
 
 
